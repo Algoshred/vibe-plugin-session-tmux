@@ -160,6 +160,60 @@ const TTYD_WS_PATH = "/ws";
 /** WebSocket subprotocol ttyd negotiates for the PTY stream. */
 const TTYD_SUBPROTOCOLS: readonly string[] = ["tty"];
 
+const WILDCARD_BIND_HOSTS = new Set(["", "0.0.0.0", "::", "[::]", "*"]);
+
+function validateTtydCredential(credential: string): string {
+  if (/[\s\r\n\0]/.test(credential)) {
+    throw new Error(
+      "ttyd credential must not contain whitespace or control characters",
+    );
+  }
+  const sep = credential.indexOf(":");
+  if (sep <= 0 || sep === credential.length - 1) {
+    throw new Error("ttyd credential must be formatted as username:password");
+  }
+  return credential;
+}
+
+/**
+ * Build hardened ttyd argv bound explicitly to loopback (`-i 127.0.0.1`).
+ * Rejects wildcard bind hosts and attaches `-c user:pass` when a credential
+ * is configured explicitly or via `VIBE_TTYD_CREDENTIAL`.
+ */
+export function buildTtydArgs(
+  ttydCmd: string,
+  port: number,
+  targetArgs: readonly string[],
+  options?: { host?: string; credential?: string },
+): string[] {
+  const host = (options?.host ?? TTYD_HOST).trim();
+  if (WILDCARD_BIND_HOSTS.has(host)) {
+    throw new Error(`Refusing to bind ttyd to wildcard host "${host}"`);
+  }
+  const args: string[] = [ttydCmd, "-i", host];
+  const credential = options?.credential ?? process.env.VIBE_TTYD_CREDENTIAL;
+  if (credential && credential.length > 0) {
+    args.push("-c", validateTtydCredential(credential));
+  }
+  args.push(
+    "-t",
+    "fontSize=14",
+    "-t",
+    `theme={"background":"#1e1e1e","foreground":"#cccccc"}`,
+    "-t",
+    "macOptionClickForcesSelection=true",
+    "-t",
+    "rightClickSelectsWord=true",
+    "-t",
+    "scrollback=10000",
+    "--writable",
+    "--port",
+    String(port),
+    ...targetArgs,
+  );
+  return args;
+}
+
 interface HealthCheckResult {
   ok: boolean;
   sessions: number;
@@ -862,7 +916,7 @@ class TmuxSessionProvider implements SessionProvider {
     const session = await this.requireSession(sessionId);
     const tmuxName = this.getTmuxName(session);
 
-    this.log.debug("Sending command", { sessionId, command });
+    this.log.debug("Sending command", { sessionId, length: command.length });
     try {
       tmuxExec(["send-keys", "-t", tmuxName, command, "Enter"]);
     } catch (err) {
@@ -881,7 +935,7 @@ class TmuxSessionProvider implements SessionProvider {
     const session = await this.requireSession(sessionId);
     const tmuxName = this.getTmuxName(session);
 
-    this.log.debug("Sending keys", { sessionId, keys });
+    this.log.debug("Sending keys", { sessionId, length: keys.length });
     try {
       tmuxExec(["send-keys", "-t", tmuxName, keys]);
     } catch (err) {
@@ -1072,34 +1126,7 @@ class TmuxSessionProvider implements SessionProvider {
     const ttydCmd = await ensureTtydBinary(this.log);
 
     const child = Bun.spawn(
-      [
-        ttydCmd,
-        "-t",
-        "fontSize=14",
-        "-t",
-        `theme={"background":"#1e1e1e","foreground":"#cccccc"}`,
-        // Native selection / copy ergonomics in xterm.js (ttyd forwards these
-        // straight to the Terminal constructor):
-        //   macOptionClickForcesSelection — let Mac users force a native
-        //     selection with Option+click even when a full-screen pane app has
-        //     mouse reporting on (matches iTerm2's Option-drag).
-        //   rightClickSelectsWord — right-click selects the word under the
-        //     cursor, so the browser's context-menu copy has something to grab.
-        //   scrollback — keep a generous local scrollback buffer.
-        "-t",
-        "macOptionClickForcesSelection=true",
-        "-t",
-        "rightClickSelectsWord=true",
-        "-t",
-        "scrollback=10000",
-        "--writable",
-        "--port",
-        String(assignedPort),
-        "tmux",
-        "attach",
-        "-t",
-        tmuxName,
-      ],
+      buildTtydArgs(ttydCmd, assignedPort, ["tmux", "attach", "-t", tmuxName]),
       {
         stdout: "ignore",
         // Pipe stderr so a ttyd that exits on launch (port already bound,
