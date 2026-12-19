@@ -9,6 +9,7 @@
  * stubs and subprocess/storage helpers replaced by SDK imports.
  */
 
+import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
 import type {
   HostServices,
@@ -320,7 +321,22 @@ interface SessionProviderCapabilities {
 // ---------------------------------------------------------------------------
 
 const PLUGIN_NAME = "session-tmux";
-const PLUGIN_VERSION = "2.3.0";
+function readPackageVersion(): string {
+  try {
+    const pkgPath = new URL("../package.json", import.meta.url);
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf-8")) as {
+      version?: unknown;
+    };
+    if (typeof parsed.version === "string" && parsed.version.trim()) {
+      return parsed.version.trim();
+    }
+  } catch {
+    /* fallback below if package.json is unavailable */
+  }
+  return "0.0.0";
+}
+
+const PLUGIN_VERSION = readPackageVersion();
 const PROVIDER_NAME = "session-tmux";
 const STORAGE_NAMESPACE = "session-tmux";
 const STORAGE_KEY_SESSIONS = "sessions";
