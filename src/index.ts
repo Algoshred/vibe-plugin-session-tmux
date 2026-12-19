@@ -11,6 +11,12 @@
 
 import { readFileSync } from "node:fs";
 import { Elysia } from "elysia";
+import {
+  applyTmuxSessionEnvironment,
+  buildTmuxEnvWrapperArgs,
+  sanitizeSessionEnvironment,
+  writeSelfUnlinkingEnvFile,
+} from "./env-security.js";
 import type {
   HostServices,
   ProfileContext,
@@ -669,6 +675,8 @@ class TmuxSessionProvider implements SessionProvider {
   // -----------------------------------------------------------------------
 
   async create(config: SessionConfig): Promise<SessionInfo> {
+    const sanitizedEnv = sanitizeSessionEnvironment(config.environment);
+
     // Attach-or-create: if caller supplied a provider-native name and a
     // matching tmux session already exists on the host, hand off to
     // adopt() so the agent and any external tmux user share the same
@@ -686,6 +694,9 @@ class TmuxSessionProvider implements SessionProvider {
         this.log.info("create(): attaching to existing tmux session", {
           target,
         });
+        if (sanitizedEnv) {
+          applyTmuxSessionEnvironment(target, sanitizedEnv, tmuxExecSilent);
+        }
         return this.adopt(target, config.name);
       }
       // No matching session — create with the exact requested name.
@@ -699,12 +710,23 @@ class TmuxSessionProvider implements SessionProvider {
           "-y",
           String(config.size.rows),
         );
-      if (config.shell) args.push(config.shell);
-      tmuxExec(args);
-      if (config.environment) {
-        for (const [k, v] of Object.entries(config.environment)) {
-          tmuxExecSilent(["set-environment", "-t", target, k, v]);
-        }
+      const envBundle = sanitizedEnv
+        ? writeSelfUnlinkingEnvFile(sanitizedEnv)
+        : null;
+      if (envBundle) {
+        args.push(...buildTmuxEnvWrapperArgs(envBundle.filePath, config.shell));
+      } else if (config.shell) {
+        args.push(config.shell);
+      }
+      try {
+        tmuxExec(args);
+        envBundle?.scheduleFallbackCleanup();
+      } catch (err) {
+        envBundle?.cleanup();
+        throw err;
+      }
+      if (sanitizedEnv) {
+        applyTmuxSessionEnvironment(target, sanitizedEnv, tmuxExecSilent);
       }
       applyTmuxSessionDefaults(target);
       if (config.command)
@@ -779,14 +801,24 @@ class TmuxSessionProvider implements SessionProvider {
         );
       }
 
-      // If a shell is specified, use it as the window command
-      if (config.shell) {
+      // Inject initial-shell environment via self-unlinking 0600 file so
+      // values never appear on argv, in scrollback, or in shell history, and
+      // reach pane 0 immediately even on an already-running tmux server.
+      const envBundle = sanitizedEnv
+        ? writeSelfUnlinkingEnvFile(sanitizedEnv)
+        : null;
+      if (envBundle) {
+        args.push(...buildTmuxEnvWrapperArgs(envBundle.filePath, config.shell));
+      } else if (config.shell) {
+        // If a shell is specified, use it as the window command
         args.push(config.shell);
       }
 
       try {
         tmuxExec(args);
+        envBundle?.scheduleFallbackCleanup();
       } catch (err) {
+        envBundle?.cleanup();
         this.log.error("Failed to create tmux session", {
           id,
           error: String(err),
@@ -797,11 +829,10 @@ class TmuxSessionProvider implements SessionProvider {
       }
     }
 
-    // Apply environment variables
-    if (config.environment) {
-      for (const [key, value] of Object.entries(config.environment)) {
-        tmuxExecSilent(["set-environment", "-t", sessionName, key, value]);
-      }
+    // Apply session-level environment variables for future windows/panes via
+    // `tmux source-file` (0600 temp file, unlinked immediately; zero argv leak).
+    if (sanitizedEnv) {
+      applyTmuxSessionEnvironment(sessionName, sanitizedEnv, tmuxExecSilent);
     }
 
     // Terminal interaction defaults (mouse off → native browser selection,
